@@ -91,6 +91,7 @@ class QAConfiguration(ModelNormal):
         return {
             'layout': (LayoutSettings,),  # noqa: E501
             'chat': (ChatFeatureConfiguration,),  # noqa: E501
+            'allow_edit_question': (bool,),  # noqa: E501
         }
 
     @cached_property
@@ -101,6 +102,7 @@ class QAConfiguration(ModelNormal):
     attribute_map = {
         'layout': 'layout',  # noqa: E501
         'chat': 'chat',  # noqa: E501
+        'allow_edit_question': 'allow_edit_question',  # noqa: E501
     }
 
     read_only_vars = {
@@ -146,6 +148,7 @@ class QAConfiguration(ModelNormal):
                                 _visited_composed_classes = (Animal,)
             layout (LayoutSettings): [optional]  # noqa: E501
             chat (ChatFeatureConfiguration): [optional]  # noqa: E501
+            allow_edit_question (bool): [optional]  # noqa: E501
         """
 
         _check_type = kwargs.pop('_check_type', True)
@@ -229,6 +232,7 @@ class QAConfiguration(ModelNormal):
                                 _visited_composed_classes = (Animal,)
             layout (LayoutSettings): [optional]  # noqa: E501
             chat (ChatFeatureConfiguration): [optional]  # noqa: E501
+            allow_edit_question (bool): [optional]  # noqa: E501
         """
 
         _check_type = kwargs.pop('_check_type', True)

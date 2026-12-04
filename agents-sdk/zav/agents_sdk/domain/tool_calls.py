@@ -3,6 +3,8 @@ import json
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional
 
+from zav.llm_tracing import Span
+
 from zav.agents_sdk.domain.agent_creator import SubAgentToolResult
 from zav.agents_sdk.domain.chat_message import ContentPartTool
 from zav.agents_sdk.domain.tools import Tool, apply_transform, format_display_text
@@ -21,6 +23,12 @@ def parse_result_dict(exec_response: Any) -> Optional[dict]:
         # A JSON array or scalar result is text to the model, not a response object.
         return parsed if isinstance(parsed, dict) else None
     return None
+
+
+def tool_text(exec_response: Any) -> str:
+    if isinstance(exec_response, (dict, list)):
+        return json.dumps(exec_response, ensure_ascii=False, default=str)
+    return str(exec_response)
 
 
 def llm_tool_result(tool: Optional[Tool], exec_response: Any) -> Any:
@@ -122,18 +130,42 @@ async def stream_tool_call(
     tool: Optional[Tool],
     params: Optional[Dict[str, Any]],
     call: Awaitable[Any],
+    span: Optional[Span] = None,
 ) -> Any:
     def emit_part(part: Optional[ContentPartTool]) -> None:
         if part is not None:
             emit(part)
 
+    call_span = (
+        span.new(
+            name=tool.name,
+            attributes={
+                "metadata": {"tool_call_id": tool_call_id},
+                "input": params or {},
+            },
+        )
+        if span is not None and tool is not None
+        else None
+    )
     emit_part(tool_running_part(tool, tool_call_id, params))
     started = time.monotonic()
     try:
         result = await call
-    except (Exception, asyncio.CancelledError):
+    except (Exception, asyncio.CancelledError) as exception:
+        if call_span is not None:
+            call_span.end(
+                attributes={
+                    "output": (
+                        "The tool call was cancelled."
+                        if isinstance(exception, asyncio.CancelledError)
+                        else str(exception)
+                    )
+                }
+            )
         emit_part(tool_completion_part(tool, tool_call_id, params, None, failed=True))
         raise
+    if call_span is not None:
+        call_span.end(attributes={"output": tool_text(llm_tool_result(tool, result))})
     emit_part(
         tool_completion_part(
             tool,

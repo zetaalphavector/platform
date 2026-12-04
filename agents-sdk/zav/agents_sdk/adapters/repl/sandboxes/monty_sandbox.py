@@ -37,8 +37,10 @@ class MontyReplSandboxConfiguration(BaseModel):
     max_duration_seconds: float = Field(
         60.0,
         description=(
-            "Cumulative CPU time budget for one REPL session. When exhausted the "
-            "session is recreated and its variables are lost."
+            "Execution time limit for one run_python call, not counting time spent "
+            "in tool calls, and the sleep budget of the session. A call that runs "
+            "longer or sleeps past the budget recreates the session and its "
+            "variables are lost."
         ),
     )
     max_memory_bytes: int = Field(256_000_000, description="Sandbox memory cap.")
@@ -51,15 +53,15 @@ _PYTHON_SUBSET = (
     "(no event loop; `await` at top level, `asyncio.gather(*calls)` without "
     "keyword arguments for parallel tool calls; await every call in the "
     "`run_python` call that creates it, since pending calls do not survive "
-    "between calls), base64, binascii, collections, dataclasses, datetime, functools, "
-    "itertools, json, math, os, pathlib, re, sys, typing, unicodedata. Absent: "
-    "textwrap, enum, contextlib, random, time, io, copy, string, struct, "
-    "operator, inspect, logging, traceback, hashlib, uuid, urllib and anything "
-    "network or process related; no third-party packages. No class inheritance, "
-    "no @classmethod/@staticmethod/@property, no generators (`yield`), no "
-    "`match`, no `eval`/`exec`; enumerate, zip, map and filter are eager. Do "
-    "string work with str methods and slicing; do not import what you do not "
-    "need."
+    "between calls), base64, binascii, bisect, collections, copy, csv, "
+    "dataclasses, datetime, decimal, fnmatch, functools, hashlib, itertools, "
+    "json, math, os, pathlib, random, re, statistics, sys, time, tomllib, typing, "
+    "unicodedata. Absent: textwrap, enum, contextlib, io, string, struct, "
+    "operator, heapq, inspect, logging, traceback, uuid, urllib and anything "
+    "network or process related; no third-party packages. No "
+    "@classmethod/@staticmethod/@property, no generators (`yield`); enumerate, "
+    "zip, map and filter are eager. Do string work with str methods and "
+    "slicing; do not import what you do not need."
 )
 
 
@@ -97,9 +99,10 @@ class MontyReplSandbox(ReplSandbox):
         return (
             "The REPL is sandboxed: no network, no environment variables and no "
             f"host filesystem beyond the mounts. `{WORKSPACE_VIRTUAL_PATH}` is "
-            f"writable and persists between calls.{read_only} The session has a "
-            f"cumulative CPU budget of {self.__max_duration_seconds:g}s; when it is "
-            "spent the session is recreated and all variables are lost.\n\n"
+            f"writable and persists between calls.{read_only} Each call may run "
+            f"for {self.__max_duration_seconds:g}s, not counting tool calls, and the "
+            f"session may sleep for {self.__max_duration_seconds:g}s in total. A call "
+            "past either limit recreates the session and all variables are lost.\n\n"
             + _PYTHON_SUBSET
         )
 
@@ -124,11 +127,11 @@ class MontyReplSandbox(ReplSandbox):
             return f"SyntaxError: {e}"
         except pydantic_monty.MontyRuntimeError as e:
             message = str(e)
-            if "time limit exceeded" in message:
+            if "time limit exceeded" in message or "sleep limit exceeded" in message:
                 await self.__reset_session()
                 message += (
-                    "\nThe REPL's time budget is exhausted; the session was reset "
-                    "and all variables are gone."
+                    "\nThe call ran past the REPL's time or sleep limit; the session "
+                    "was reset and all variables are gone."
                 )
             return f"Error: {message}"
         except Exception as e:
@@ -177,7 +180,8 @@ class MontyReplSandbox(ReplSandbox):
             self.__pool = await pydantic_monty.AsyncMonty().__aenter__()
         self.__session_context = self.__pool.checkout(
             limits={
-                "max_duration_secs": self.__max_duration_seconds,
+                "max_feed_duration_secs": self.__max_duration_seconds,
+                "max_total_sleep_secs": self.__max_duration_seconds,
                 "max_memory": self.__max_memory_bytes,
             }
         )

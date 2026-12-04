@@ -61,7 +61,9 @@ class MCPOAuthIntegrationStore:
                         record.tenant, record.user_uuid, record.server_name
                     )
                     continue
-                await self.__repository.save_user_integration(record)
+                # A row that holds more keeps its expired sign-in: every reader
+                # checks expiry, and rewriting it here races the other requests
+                # that load the same connections at once.
             if not _is_empty(record):
                 states[record.server_name] = MCPOAuthConnectionState(
                     server_name=record.server_name,
