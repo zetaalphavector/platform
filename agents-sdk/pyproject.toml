@@ -1,6 +1,6 @@
 [project]
 name = "zetaalpha.agents"
-version = "0.6.1"
+version = "0.7.0"
 description = "The Agents SDK is designed to provide a flexible, scalable, and efficient framework for building, testing, and deploying LLM agents."
 readme = "README.md"
 authors = [
