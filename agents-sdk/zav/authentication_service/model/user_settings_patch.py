@@ -66,16 +66,21 @@ class UserSettingsPatch(ModelNormal):
     }
 
     validations = {
+        ('first_name',): {
+            'max_length': 256,
+        },
+        ('last_name',): {
+            'max_length': 256,
+        },
+        ('language',): {
+            'max_length': 256,
+        },
+        ('affiliation',): {
+            'max_length': 256,
+        },
     }
 
-    @cached_property
-    def additional_properties_type():
-        """
-        This must be a method because a model may have properties that are
-        of type self, this must run after the class is loaded
-        """
-        lazy_import()
-        return (bool, date, datetime, dict, float, int, list, str, none_type,)  # noqa: E501
+    additional_properties_type = None
 
     _nullable = False
 

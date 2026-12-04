@@ -171,7 +171,13 @@ def positional_to_keyword(tool: Tool, args: tuple, kwargs: Dict[str, Any]):
 
 
 def json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        return parsed if isinstance(parsed, (dict, list)) else value
+    if value is None or isinstance(value, (int, float, bool)):
         return value
     if isinstance(value, BaseModel):
         return json.loads(value.json())
@@ -358,10 +364,9 @@ class ReplProvider:
             # Returned, not raised: Monty's gather() takes no return_exceptions,
             # so one raising call would lose the results of the calls beside it.
             try:
-                result = await execution
+                return json_safe(llm_tool_result(tool, await execution))
             except Exception as e:
                 return {"error": str(e)}
-            return json_safe(llm_tool_result(tool, result))
 
         call.__name__ = python_name(tool.name)
         return call

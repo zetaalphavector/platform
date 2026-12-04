@@ -44,6 +44,7 @@ from zav.agents_sdk.domain.tool_calls import (
     stream_tool_call,
     tool_completion_part,
     tool_running_part,
+    tool_text,
 )
 from zav.agents_sdk.domain.tools import (
     CallDecision,
@@ -108,12 +109,6 @@ class ToolCallResult(BaseModel):
 
     chat_completion: Optional[ChatCompletion] = None
     should_return_to_user: bool = False
-
-
-def _tool_text(exec_response: Any) -> str:
-    if isinstance(exec_response, (dict, list)):
-        return json.dumps(exec_response, ensure_ascii=False, default=str)
-    return str(exec_response)
 
 
 class ToolCallRunner:
@@ -544,7 +539,8 @@ class ToolCallRunner:
                     f"Tool {tool_name} not found. Please provide a valid tool name."
                 )
             frame = ToolCallFrame(
-                tool_call_request.id, functools.partial(stream_tool_call, emit)
+                tool_call_request.id,
+                functools.partial(stream_tool_call, emit, span=tool_span),
             )
             started = time.monotonic()
             decision: Optional[ResultDecision] = None
@@ -583,7 +579,7 @@ class ToolCallRunner:
                 tool_response = exec_response.text
                 exec_response = {"text": exec_response.text}
             else:
-                tool_response = _tool_text(llm_tool_result(meta["tool"], exec_response))
+                tool_response = tool_text(llm_tool_result(meta["tool"], exec_response))
             if verdict.note:
                 tool_response = f"{verdict.note}\n\n{tool_response}"
             if tool_span:
