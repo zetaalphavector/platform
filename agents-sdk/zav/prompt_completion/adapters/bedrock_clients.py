@@ -23,6 +23,7 @@ from zav.prompt_completion.client import (
     ChatMessage,
     ChatMessageSender,
     ChatResponse,
+    ChatUsage,
     PromptAnswer,
     PromptCompletionClient,
     PromptResponse,
@@ -286,7 +287,18 @@ class BedrockChatClient(ChatCompletionClient):
             role="assistant",
         )
 
-        return ChatResponse(error=None, chat_message=chat_message)
+        return ChatResponse(
+            error=None,
+            chat_message=chat_message,
+            usage=(
+                ChatUsage(
+                    input_tokens=usage.get("inputTokens", 0),
+                    output_tokens=usage.get("outputTokens", 0),
+                )
+                if usage
+                else None
+            ),
+        )
 
 
 @PromptClientFactory.register(LLMProviderName.BEDROCK, LLMModelType.CHAT)

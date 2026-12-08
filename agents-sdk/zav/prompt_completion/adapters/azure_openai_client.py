@@ -1,4 +1,5 @@
 import inspect
+import re
 from typing import Awaitable, Callable, Optional, Union
 
 import openai
@@ -32,6 +33,13 @@ from zav.prompt_completion.client_factories import (
     PromptClientFactory,
     PromptWithLogitsClientFactory,
 )
+
+_FIRST_API_VERSION_WITH_STREAM_USAGE = "2024-09-01"
+
+
+def streams_usage(api_version: str) -> bool:
+    released = re.match(r"\d{4}-\d{2}-\d{2}", api_version)
+    return released is None or released.group() >= _FIRST_API_VERSION_WITH_STREAM_USAGE
 
 
 def build_client(
@@ -211,7 +219,12 @@ class AzureOpenAiChatClient(OpenAiChatClient):
         span: Optional[Span] = None,
     ) -> "AzureOpenAiChatClient":
         client = build_client(vendor_configuration)
-        return cls(client=client, model_configuration=model_configuration, span=span)
+        return cls(
+            client=client,
+            model_configuration=model_configuration,
+            span=span,
+            stream_usage=streams_usage(vendor_configuration.api_version),
+        )
 
 
 @PromptClientFactory.register(LLMProviderName.AZURE_OPENAI, LLMModelType.CHAT)

@@ -55,6 +55,7 @@ class EmailString(ModelSimple):
 
     validations = {
         ('value',): {
+            'max_length': 254,
             'regex': {
                 'pattern': r'',  # noqa: E501
             },

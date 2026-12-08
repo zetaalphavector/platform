@@ -2,16 +2,23 @@ import asyncio
 import ipaddress
 import socket
 import time
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlparse, urlunparse
+from urllib.request import (  # type: ignore[attr-defined]  # missing from typeshed
+    getproxies_environment,
+    proxy_bypass_environment,
+)
 
 import httpx
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 ResolveHost = Callable[[str], Awaitable[list[IPAddress]]]
 ResolveHostSync = Callable[[str], list[IPAddress]]
+# Proxy URL by scheme, and the NO_PROXY list under "no", as
+# urllib.request.getproxies_environment() reads them.
+Proxies = Mapping[str, str]
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -313,6 +320,19 @@ def dial_address(
         return None
 
 
+def proxy_for(url: str, proxies: Proxies) -> Optional[str]:
+    """The proxy a request to `url` goes through, None when it connects
+    directly: the proxy for its scheme, unless NO_PROXY names its host. The
+    same choice aiohttp makes with trust_env on Linux."""
+    parsed = urlparse(url)
+    proxy = proxies.get(parsed.scheme.lower())
+    if not proxy or not parsed.hostname:
+        return None
+    if proxy_bypass_environment(parsed.hostname, proxies):
+        return None
+    return proxy
+
+
 def pin_request_to_ip(request: httpx.Request, ip: str, host: str) -> None:
     if not ip or ip == host:
         # No pin to apply (IP literal or unresolved). Clear any SNI override a
@@ -330,12 +350,30 @@ def pin_request_to_ip(request: httpx.Request, ip: str, host: str) -> None:
     request.url = request.url.copy_with(host=ip)
 
 
+def _default_proxies(inner: object) -> Proxies:
+    return getproxies_environment() if inner is None else {}
+
+
+def _proxy_transport(proxy: str) -> httpx.BaseTransport:
+    return httpx.HTTPTransport(proxy=proxy)
+
+
+def _async_proxy_transport(proxy: str) -> httpx.AsyncBaseTransport:
+    return httpx.AsyncHTTPTransport(proxy=proxy)
+
+
 class SafeTransport(httpx.BaseTransport):
-    """Validates, resolves and IP-pins every request (redirect hops included)
-    before delegating to the wrapped transport. Raises CrawlBlocked for a URL
-    that targets a disallowed or internal address. With resolve_and_pin=False
-    the caller owns connection safety (e.g. an injected test transport), so only
-    URL validation runs."""
+    """Validates and resolves every request (redirect hops included) before
+    delegating, and raises CrawlBlocked for a URL that targets a disallowed or
+    internal address. A direct request is pinned to the checked IP. A request
+    a proxy in `proxies` applies to goes through that proxy by hostname once
+    every address the name resolves to is checked. The proxy resolves the name
+    again, so a name that changes to a private address between the two
+    look-ups is reached unless the proxy refuses private destinations.
+    `proxies` defaults to the environment's when no `inner` transport is
+    given, and to none when one is: an injected transport owns the
+    connection. With resolve_and_pin=False the caller owns connection safety
+    (e.g. an injected test transport), so only URL validation runs."""
 
     def __init__(
         self,
@@ -344,22 +382,31 @@ class SafeTransport(httpx.BaseTransport):
         inner: Optional[httpx.BaseTransport] = None,
         policy: UrlPolicy = _DEFAULT_POLICY,
         resolve_and_pin: bool = True,
+        proxies: Optional[Proxies] = None,
+        open_proxy_transport: Callable[[str], httpx.BaseTransport] = _proxy_transport,
     ) -> None:
         self.__resolve_host = resolve_host
         self.__inner = inner or httpx.HTTPTransport()
         self.__policy = policy
         self.__resolve_and_pin = resolve_and_pin
+        self.__proxies = _default_proxies(inner) if proxies is None else proxies
+        self.__open_proxy_transport = open_proxy_transport
+        self.__proxy_transports: dict[str, httpx.BaseTransport] = {}
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         original_url = request.url
         parsed = self.__policy.validate(str(request.url))
+        proxy = proxy_for(str(request.url), self.__proxies)
         ip = ""
         if self.__resolve_and_pin and not parsed.is_ip_literal:
             addresses = list(self.__resolve_host(parsed.hostname))
             if not addresses_are_safe(addresses):
                 raise CrawlBlocked("blocked_resolved_ip")
-            ip = str(addresses[0])
+            if proxy is None:
+                ip = str(addresses[0])
         pin_request_to_ip(request, ip, parsed.hostname)
+        if proxy is not None:
+            return self.__proxy_transport(proxy).handle_request(request)
         try:
             return self.__inner.handle_request(request)
         finally:
@@ -370,6 +417,13 @@ class SafeTransport(httpx.BaseTransport):
 
     def close(self) -> None:
         self.__inner.close()
+        for transport in self.__proxy_transports.values():
+            transport.close()
+
+    def __proxy_transport(self, proxy: str) -> httpx.BaseTransport:
+        if proxy not in self.__proxy_transports:
+            self.__proxy_transports[proxy] = self.__open_proxy_transport(proxy)
+        return self.__proxy_transports[proxy]
 
 
 class SafeAsyncTransport(httpx.AsyncBaseTransport):
@@ -380,22 +434,33 @@ class SafeAsyncTransport(httpx.AsyncBaseTransport):
         inner: Optional[httpx.AsyncBaseTransport] = None,
         policy: UrlPolicy = _DEFAULT_POLICY,
         resolve_and_pin: bool = True,
+        proxies: Optional[Proxies] = None,
+        open_proxy_transport: Callable[
+            [str], httpx.AsyncBaseTransport
+        ] = _async_proxy_transport,
     ) -> None:
         self.__resolve_host = resolve_host
         self.__inner = inner or httpx.AsyncHTTPTransport()
         self.__policy = policy
         self.__resolve_and_pin = resolve_and_pin
+        self.__proxies = _default_proxies(inner) if proxies is None else proxies
+        self.__open_proxy_transport = open_proxy_transport
+        self.__proxy_transports: dict[str, httpx.AsyncBaseTransport] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         original_url = request.url
         parsed = self.__policy.validate(str(request.url))
+        proxy = proxy_for(str(request.url), self.__proxies)
         ip = ""
         if self.__resolve_and_pin and not parsed.is_ip_literal:
             addresses = list(await self.__resolve_host(parsed.hostname))
             if not addresses_are_safe(addresses):
                 raise CrawlBlocked("blocked_resolved_ip")
-            ip = str(addresses[0])
+            if proxy is None:
+                ip = str(addresses[0])
         pin_request_to_ip(request, ip, parsed.hostname)
+        if proxy is not None:
+            return await self.__proxy_transport(proxy).handle_async_request(request)
         try:
             return await self.__inner.handle_async_request(request)
         finally:
@@ -404,3 +469,10 @@ class SafeAsyncTransport(httpx.AsyncBaseTransport):
 
     async def aclose(self) -> None:
         await self.__inner.aclose()
+        for transport in self.__proxy_transports.values():
+            await transport.aclose()
+
+    def __proxy_transport(self, proxy: str) -> httpx.AsyncBaseTransport:
+        if proxy not in self.__proxy_transports:
+            self.__proxy_transports[proxy] = self.__open_proxy_transport(proxy)
+        return self.__proxy_transports[proxy]

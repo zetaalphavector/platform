@@ -33,11 +33,13 @@ from zav.prompt_completion.adapters.errors import (
     generate_content_filter_error,
     generate_prompt_too_long_error,
     generate_rate_limit_error,
+    is_prompt_too_long,
 )
 from zav.prompt_completion.adapters.openai_clients import (
     OpenAiChatClient2PromptClientAdapter,
     stream_response_item,
 )
+from zav.prompt_completion.adapters.streaming import with_usage_on_last
 from zav.prompt_completion.adapters.tracing import create_span, end_span
 from zav.prompt_completion.client import (
     BotConversation,
@@ -46,6 +48,7 @@ from zav.prompt_completion.client import (
     ChatMessage,
     ChatMessageSender,
     ChatResponse,
+    ChatUsage,
     FunctionCallRequest,
     ToolCallRequest,
 )
@@ -222,11 +225,13 @@ class OpenAiResponsesClient(ChatCompletionClient):
 
             response = await self.__client.responses.create(**kwargs)
             if stream:
-                return self.__stream_response(
-                    stream=cast(AsyncIterator[Any], response),
-                    span=generation_span,
-                    legacy_tool_names=set(legacy_tools),
-                    modern_tool_names=modern_tool_names,
+                return with_usage_on_last(
+                    self.__stream_response(
+                        stream=cast(AsyncIterator[Any], response),
+                        span=generation_span,
+                        legacy_tool_names=set(legacy_tools),
+                        modern_tool_names=modern_tool_names,
+                    )
                 )
             return self.__completed_response(
                 response_data=self.__response_dict(response),
@@ -650,6 +655,8 @@ class OpenAiResponsesClient(ChatCompletionClient):
                         or terminal_message.reasoning_summary is not None
                     ):
                         yield terminal_response
+                    else:
+                        yield ChatResponse(usage=terminal_response.usage)
                     return
 
                 if event_type in ("response.failed", "response.incomplete"):
@@ -723,15 +730,23 @@ class OpenAiResponsesClient(ChatCompletionClient):
             reasoning_summary=chat_message.reasoning_summary,
             model=response_data.get("model"),
         )
-        return ChatResponse(error=None, chat_message=chat_message)
+        return ChatResponse(
+            error=None,
+            chat_message=chat_message,
+            usage=(
+                ChatUsage(
+                    input_tokens=usage.get("input_tokens") or 0,
+                    output_tokens=usage.get("output_tokens") or 0,
+                )
+                if usage
+                else None
+            ),
+        )
 
     def __error_response(self, error: Exception, span: Optional[Span]) -> ChatResponse:
         if isinstance(error, BadRequestError):
             self.__end_error_span(span, error.message)
-            if error.status_code == 400 and (
-                "context_length_exceeded" in error.message
-                or "string too long" in error.message
-            ):
+            if error.status_code == 400 and is_prompt_too_long(error.message):
                 return ChatResponse(
                     error=generate_prompt_too_long_error(error.message),
                     chat_message=None,

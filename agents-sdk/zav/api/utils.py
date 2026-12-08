@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from zav.logging import logger
 from zav.message_bus import HandlerException
 from zav.pydantic_compat import ValidationError
 
@@ -10,6 +11,9 @@ from zav.api.errors import (
     NotFoundException,
     UnknownException,
 )
+
+# Exception text can carry SQL, hostnames or file paths: it goes to the log only.
+INTERNAL_ERROR = "Internal server error."
 
 
 def add_exception_handlers(app: FastAPI):
@@ -27,11 +31,13 @@ def add_exception_handlers(app: FastAPI):
 
     @app.exception_handler(HandlerException)
     async def handler_exception_handler(request: Request, exc: HandlerException):
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        logger.exception(exc)
+        return JSONResponse(status_code=500, content={"detail": INTERNAL_ERROR})
 
     @app.exception_handler(UnknownException)
     async def unknown_handler(request: Request, exc: UnknownException):
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        logger.exception(exc)
+        return JSONResponse(status_code=500, content={"detail": INTERNAL_ERROR})
 
     @app.exception_handler(ValidationError)
     async def validation_error_handler(request: Request, exc: ValidationError):
@@ -39,7 +45,8 @@ def add_exception_handlers(app: FastAPI):
 
     @app.exception_handler(Exception)
     async def exception_handler(request: Request, exc: Exception):
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        logger.exception(exc)
+        return JSONResponse(status_code=500, content={"detail": INTERNAL_ERROR})
 
 
 def use_route_names_as_operation_ids(app: FastAPI) -> None:

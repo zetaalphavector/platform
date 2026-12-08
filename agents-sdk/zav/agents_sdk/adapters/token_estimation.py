@@ -1,12 +1,12 @@
-_CHARS_PER_TOKEN = 4
+CHARS_PER_TOKEN = 2.5
 
 
 def count_tokens(text: str) -> int:
-    return len(text) // _CHARS_PER_TOKEN
+    return int(len(text) / CHARS_PER_TOKEN)
 
 
 def truncate_to_tokens(text: str, max_tokens: int) -> str:
-    max_chars = max_tokens * _CHARS_PER_TOKEN
+    max_chars = int(max_tokens * CHARS_PER_TOKEN)
     if len(text) <= max_chars:
         return text
     return text[:max_chars]

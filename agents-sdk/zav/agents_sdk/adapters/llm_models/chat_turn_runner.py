@@ -4,6 +4,7 @@ from zav.llm_tracing import Span
 from zav.prompt_completion import ChatCompletionClient
 from zav.prompt_completion import ChatMessage as PcChatMessage
 from zav.prompt_completion import ChatResponse as PcChatResponse
+from zav.prompt_completion import PromptTooLargeError
 from zav.pydantic_compat import PYDANTIC_V2
 
 from zav.agents_sdk.adapters.llm_models.chat_completion_types import (
@@ -428,17 +429,39 @@ class ChatTurnRunner:
                 if tool.options.on_demand
             }
         if not streaming:
-            yield convert_chat_response(
-                await self.__complete_once(
+            response = await self.__complete_once(
+                request, state, offered, tool_choice, on_demand, False
+            )
+            if self.__compacts_after_overflow(response):
+                response = await self.__complete_once(
                     request, state, offered, tool_choice, on_demand, False
                 )
-            )
+            self.__record_usage(response)
+            yield convert_chat_response(response)
             return
         chunks = await self.__complete_once(
             request, state, offered, tool_choice, on_demand, True
         )
         async for chunk in chunks:
+            if self.__compacts_after_overflow(chunk):
+                chunks = await self.__complete_once(
+                    request, state, offered, tool_choice, on_demand, True
+                )
+                async for chunk in chunks:
+                    self.__record_usage(chunk)
+                    yield convert_chat_response(chunk)
+                return
+            self.__record_usage(chunk)
             yield convert_chat_response(chunk)
+
+    def __compacts_after_overflow(self, response: PcChatResponse) -> bool:
+        return isinstance(
+            response.error, PromptTooLargeError
+        ) and self.__request_builder.record_overflow(response.error.extra_tokens)
+
+    def __record_usage(self, response: PcChatResponse) -> None:
+        if response.usage is not None:
+            self.__request_builder.record_usage(response.usage)
 
     @staticmethod
     async def __drain(model_stream: AsyncIterator[ChatResponse]) -> None:

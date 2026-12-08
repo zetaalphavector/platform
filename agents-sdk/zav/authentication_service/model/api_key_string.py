@@ -55,6 +55,7 @@ class ApiKeyString(ModelSimple):
 
     validations = {
         ('value',): {
+            'max_length': 128,
             'regex': {
                 'pattern': r'',  # noqa: E501
             },

@@ -16,6 +16,7 @@ from openai.types.chat.chat_completion_named_tool_choice_param import (
 from openai.types.chat.chat_completion_tool_param import ChatCompletionToolParam
 from openai.types.chat.completion_create_params import Function
 from openai.types.completion_choice import CompletionChoice
+from openai.types.completion_usage import CompletionUsage
 from typing_extensions import Literal
 from zav.llm_domain import (
     LLMModelConfiguration,
@@ -32,7 +33,9 @@ from zav.prompt_completion.adapters.errors import (
     generate_content_filter_error,
     generate_prompt_too_long_error,
     generate_rate_limit_error,
+    is_prompt_too_long,
 )
+from zav.prompt_completion.adapters.streaming import with_usage_on_last
 from zav.prompt_completion.adapters.tracing import create_span, end_span
 from zav.prompt_completion.client import (
     BotConversation,
@@ -41,6 +44,7 @@ from zav.prompt_completion.client import (
     ChatMessage,
     ChatMessageSender,
     ChatResponse,
+    ChatUsage,
     FunctionCallRequest,
     PromptAnswer,
     PromptAnswerWithLogits,
@@ -117,6 +121,25 @@ def build_client(vendor_configuration: OpenAIConfiguration):
             organization=organization,
             base_url=vendor_configuration.openai_api_base,
         )
+
+
+def _chat_usage(usage: CompletionUsage) -> ChatUsage:
+    return ChatUsage(
+        input_tokens=usage.prompt_tokens, output_tokens=usage.completion_tokens
+    )
+
+
+def _span_usage(usage: Optional[ChatUsage]) -> Dict[str, Any]:
+    if usage is None:
+        return {}
+    return {
+        "usage": {
+            "input": usage.input_tokens,
+            "output": usage.output_tokens,
+            "total": usage.input_tokens + usage.output_tokens,
+            "unit": "TOKENS",
+        }
+    }
 
 
 @PromptWithLogitsClientFactory.register(
@@ -197,9 +220,7 @@ class OpenAiPromptWithLogitsClient(PromptCompletionWithLogitsClient):
                 )
             # Same error for any number of prompts, the message refers to the
             # first prompt that was too long. It doesn't say which one.
-            if e.status_code == 400 and (
-                "context_length_exceeded" in e.message or "string too long" in e.message
-            ):
+            if e.status_code == 400 and is_prompt_too_long(e.message):
                 error: Exception = generate_prompt_too_long_error(e.message)
             else:
                 error = Exception(f"Prompt completion failed with error: {e.message}")
@@ -324,9 +345,7 @@ class OpenAiPromptClient(PromptCompletionClient):
                 )
             # Same error for any number of prompts, the message refers to the
             # first prompt that was too long. It doesn't say which one.
-            if e.status_code == 400 and (
-                "context_length_exceeded" in e.message or "string too long" in e.message
-            ):
+            if e.status_code == 400 and is_prompt_too_long(e.message):
                 error = generate_prompt_too_long_error(e.message)
                 return PromptResponse(error=error, prompt_answer=None)
             else:
@@ -376,12 +395,14 @@ class OpenAiChatClient(ChatCompletionClient):
         client: Union[openai.AsyncAzureOpenAI, openai.AsyncOpenAI],
         model_configuration: LLMModelConfiguration,
         span: Optional[Span] = None,
+        stream_usage: bool = True,
     ):
         self.__client = client
         self.__model_name = model_configuration.name
         self.__model_temperature = model_configuration.temperature
         self.__max_tokens = model_configuration.max_tokens
         self.__json_output = model_configuration.json_output
+        self.__stream_usage = stream_usage
         self.__interleave_system_message = model_configuration.interleave_system_message
         self.__logprobs = model_configuration.logprobs
         self.__seed = model_configuration.seed
@@ -468,6 +489,8 @@ class OpenAiChatClient(ChatCompletionClient):
                 **functions_dict,
                 **tools_dict,
             }
+            if stream and self.__stream_usage:
+                kwargs["stream_options"] = {"include_usage": True}
             if self.__json_output:
                 kwargs["response_format"] = {"type": "json_object"}
             if max_tokens := (request.get("max_tokens") or self.__max_tokens):
@@ -506,7 +529,7 @@ class OpenAiChatClient(ChatCompletionClient):
                     function_call_buffer_trace: Optional[OAIFunctionCall] = None
                     tool_calls_buffer: List[OAIToolCall] = []
                     tool_calls_buffer_trace: List[OAIToolCall] = []
-                    usage_buffer: Dict = {}
+                    usage: Optional[ChatUsage] = None
                     model_buffer: Optional[str] = None
                     async for chunk in response:
                         if generation_span and completion_start_time is None:
@@ -518,18 +541,8 @@ class OpenAiChatClient(ChatCompletionClient):
                             )
                         if generation_span:
                             model_buffer = chunk.model or model_buffer
-                            usage_buffer = (
-                                {
-                                    "usage": {
-                                        "input": chunk.usage.prompt_tokens,
-                                        "output": chunk.usage.completion_tokens,
-                                        "total": chunk.usage.total_tokens,
-                                        "unit": "TOKENS",
-                                    }
-                                }
-                                if chunk.usage
-                                else {}
-                            )
+                        if chunk.usage:
+                            usage = _chat_usage(chunk.usage)
                         choice_chunk = chunk.choices[0] if chunk.choices else None
                         if choice_chunk is None:
                             # This is a completion chunk with no choices, skip it
@@ -683,7 +696,7 @@ class OpenAiChatClient(ChatCompletionClient):
                             )
                     end_span(
                         tool_calls=tool_calls_buffer_trace,
-                        usage=usage_buffer,
+                        usage=_span_usage(usage),
                         span=generation_span,
                         content=content_buffer,
                         role=role_buffer,
@@ -691,8 +704,9 @@ class OpenAiChatClient(ChatCompletionClient):
                         log_probs=log_probs_buffer if log_probs_buffer else None,
                         model=model_buffer,
                     )
+                    yield ChatResponse(usage=usage)
 
-                return stream_response(response)
+                return with_usage_on_last(stream_response(response))
 
             else:
                 choice = response.choices[0]
@@ -739,20 +753,10 @@ class OpenAiChatClient(ChatCompletionClient):
                     if choice.logprobs and (probs := choice.logprobs.content)
                     else None
                 )
+                usage = _chat_usage(response.usage) if response.usage else None
                 end_span(
                     tool_calls=tool_calls,
-                    usage=(
-                        {
-                            "usage": {
-                                "input": response.usage.prompt_tokens,
-                                "output": response.usage.completion_tokens,
-                                "total": response.usage.total_tokens,
-                                "unit": "TOKENS",
-                            }
-                        }
-                        if response.usage
-                        else {}
-                    ),
+                    usage=_span_usage(usage),
                     span=generation_span,
                     content=choice.message.content,
                     role=choice.message.role,
@@ -766,7 +770,7 @@ class OpenAiChatClient(ChatCompletionClient):
                     function_call=function_call,
                     tool_calls=tool_calls,
                 )
-                return ChatResponse(error=None, chat_message=chat_message)
+                return ChatResponse(error=None, chat_message=chat_message, usage=usage)
         except BadRequestError as e:
             if generation_span:
                 generation_span.end(
@@ -775,9 +779,7 @@ class OpenAiChatClient(ChatCompletionClient):
                         "status_message": e.message,
                     }
                 )
-            if e.status_code == 400 and (
-                "context_length_exceeded" in e.message or "string too long" in e.message
-            ):
+            if e.status_code == 400 and is_prompt_too_long(e.message):
                 error: Exception = generate_prompt_too_long_error(e.message)
             elif getattr(e, "code", None) == "content_filter" or (
                 "content_filter" in (e.message or "")

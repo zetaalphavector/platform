@@ -19,19 +19,45 @@ def __extract_int_from_text(pattern: str, text: str) -> Optional[int]:
     return None
 
 
+_VLLM_MAX_TOKENS = r"'max_tokens' or 'max_completion_tokens' is too large: (\d+)"
+
+
+def is_prompt_too_long(error_message: str) -> bool:
+    max_tokens_limit = __extract_int_from_text(
+        r"maximum context length is (\d+) tokens", error_message
+    )
+    output_tokens = __extract_int_from_text(_VLLM_MAX_TOKENS, error_message)
+    if max_tokens_limit and output_tokens and output_tokens >= max_tokens_limit:
+        return False
+    return any(
+        marker in error_message
+        for marker in (
+            "context_length_exceeded",
+            "string too long",
+            "maximum context length is",
+        )
+    )
+
+
 def generate_prompt_too_long_error(error_message: str) -> PromptTooLargeError:
     max_tokens_limit = __extract_int_from_text(
         r"maximum context length is (\d+) tokens", error_message
     )
     requested_tokens = __extract_int_from_text(
-        r"resulted in (\d+) tokens", error_message
+        r"(?:resulted in|contains|you requested|has) (?:at least )?(\d+) "
+        r"(?:input )?tokens",
+        error_message,
     )
+    output_tokens = __extract_int_from_text(_VLLM_MAX_TOKENS, error_message)
     extra_tokens = (
-        requested_tokens - max_tokens_limit
+        requested_tokens + (output_tokens or 0) - max_tokens_limit
         if max_tokens_limit and requested_tokens
         else None
     )
-    return PromptTooLargeError(error_message, extra_tokens)
+    return PromptTooLargeError(
+        error_message,
+        extra_tokens if extra_tokens is not None and extra_tokens > 0 else None,
+    )
 
 
 _DURATION_UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
