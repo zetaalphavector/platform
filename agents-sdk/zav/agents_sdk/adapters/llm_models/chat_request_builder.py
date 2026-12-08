@@ -3,6 +3,7 @@ from typing import AbstractSet, Dict, List, Optional, Union
 from zav.llm_domain import ToolSearchMethodSettings
 from zav.prompt_completion import BotConversation, ChatClientRequest
 from zav.prompt_completion import ChatMessage as PcChatMessage
+from zav.prompt_completion import ChatUsage
 
 from zav.agents_sdk.adapters.llm_models.chat_turn_request import ChatTurnRequest
 from zav.agents_sdk.adapters.llm_models.context_window_manager import (
@@ -46,6 +47,12 @@ class ChatRequestBuilder:
         """The tools that read back tool output compaction cut."""
         return self.__context_window_manager.get_tools()
 
+    def record_usage(self, usage: ChatUsage) -> None:
+        self.__context_window_manager.record_usage(usage)
+
+    def record_overflow(self, extra_tokens: Optional[int]) -> bool:
+        return self.__context_window_manager.record_overflow(extra_tokens)
+
     async def build(
         self,
         request: ChatTurnRequest,
@@ -62,7 +69,7 @@ class ChatRequestBuilder:
         )
 
         if self.__context_window_manager.needs_compaction(
-            pc_messages, request.bot_setup_description
+            pc_messages, request.bot_setup_description, tools_dict, request.max_tokens
         ):
             pc_messages = await self.__context_window_manager.compact(
                 pc_messages, request.bot_setup_description

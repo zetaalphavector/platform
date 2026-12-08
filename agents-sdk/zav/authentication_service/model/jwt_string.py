@@ -55,6 +55,7 @@ class JWTString(ModelSimple):
 
     validations = {
         ('value',): {
+            'max_length': 32768,
             'regex': {
                 'pattern': r'',  # noqa: E501
             },

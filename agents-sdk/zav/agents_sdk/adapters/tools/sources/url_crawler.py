@@ -97,13 +97,19 @@ class _HTMLToTextParser(HTMLParser):
         }
     )
 
-    def __init__(self, *, include_images: bool = False) -> None:
+    def __init__(
+        self, *, include_images: bool = False, collapse_whitespace: bool = False
+    ) -> None:
         super().__init__()
         self._pieces: list[str] = []
         self._skip = False
+        self._pre_depth = 0
         self._include_images = include_images
+        self._collapse_whitespace = collapse_whitespace
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag == "pre":
+            self._pre_depth += 1
         if tag in self.SKIP_TAGS:
             self._skip = True
         elif tag in self.BLOCK_TAGS:
@@ -114,17 +120,29 @@ class _HTMLToTextParser(HTMLParser):
                 self._pieces.append(f"\n{marker}\n")
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "pre" and self._pre_depth:
+            self._pre_depth -= 1
         if tag in self.SKIP_TAGS:
             self._skip = False
         elif tag in self.BLOCK_TAGS:
             self._pieces.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self._skip:
+        if self._skip:
+            return
+        if self._pre_depth or not self._collapse_whitespace:
             self._pieces.append(data)
+            return
+        text = re.sub(r"\s+", " ", data)
+        if not self._pieces or self._pieces[-1].endswith("\n"):
+            text = text.lstrip()
+        if text:
+            self._pieces.append(text)
 
     def get_text(self) -> str:
         raw = "".join(self._pieces)
+        if self._collapse_whitespace:
+            raw = "\n".join(line.rstrip(" \t") for line in raw.split("\n"))
         return re.sub(r"\n{3,}", "\n\n", raw).strip()
 
 
@@ -285,7 +303,7 @@ def parse_html(
         return parser.get_text()
     if as_markdown:
         return markdownify(_sanitize_html(html), heading_style="ATX").strip()
-    parser = _HTMLToTextParser(include_images=include_images)
+    parser = _HTMLToTextParser(include_images=include_images, collapse_whitespace=True)
     parser.feed(html)
     return parser.get_text()
 
@@ -479,10 +497,11 @@ class WebPageCrawler:
         timeout = (
             httpx.Timeout(self.__timeout_seconds) if self.__timeout_seconds else None
         )
-        # The transport validates, resolves and IP-pins every hop (redirects
-        # included), so httpx follows redirects on its own. When a transport is
-        # injected the caller owns connection safety, so resolution and pinning
-        # are skipped and only URL validation runs.
+        # The transport validates and resolves every hop (redirects included)
+        # and pins each direct one to the checked address, so httpx follows
+        # redirects on its own. When a transport is injected the caller owns
+        # connection safety, so resolution and pinning are skipped and only URL
+        # validation runs.
         transport = url_safety.SafeAsyncTransport(
             resolve_host=self.__resolve_host,
             inner=self.__transport,

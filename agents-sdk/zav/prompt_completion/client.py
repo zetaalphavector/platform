@@ -150,9 +150,18 @@ class ChatMessage(BaseModel):
         return str_repr
 
 
+class ChatUsage(BaseModel):
+    input_tokens: int = Field(
+        description="The whole prompt as the provider counted it, cached tokens "
+        "included."
+    )
+    output_tokens: int
+
+
 class ChatResponse(BaseModel):
     error: Optional[Exception] = None
     chat_message: Optional[ChatMessage] = None
+    usage: Optional[ChatUsage] = None
 
     if PYDANTIC_V2:
         model_config = ConfigDict(arbitrary_types_allowed=True)

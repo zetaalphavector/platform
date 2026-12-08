@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set
+
+from zav.logging import logger
 
 # Fields that must always be supplied by the service layer / handler itself and
 # therefore must not be overridden by user-supplied ``bot_params``.
@@ -14,8 +16,8 @@ _PROTECTED_HANDLER_PARAMS: Set[str] = {
     "sub_agent_approvals",
 }
 
-# Spawn limits, tool rules, the agent's prompt and its tool-step cap belong to
-# the agent setup and the tenant: only the setup sets them.
+# Spawn limits, tool rules, the agent's prompt, its tool-step cap and whether it
+# runs code belong to the agent setup and the tenant: only the setup sets them.
 # Otherwise a request, or a delegable agent's stored ``bot_params``, could fill
 # them in for every agent of the tree it starts. So are the platform services'
 # URLs: their clients send the caller's credentials there.
@@ -25,6 +27,7 @@ _SETUP_ONLY_PARAMS: Set[str] = {
     "system_prompt",
     "system_prompt_provider_configuration",
     "max_nesting_level",
+    "repl_provider_configuration",
     "chat_service_url",
     "zav_notes_api_host",
     "zav_pipeline_service_url",
@@ -40,12 +43,14 @@ _SETUP_ONLY_PARAMS: Set[str] = {
 # (``my_documents``) is the admin's choice. A system prompt source's block is
 # the agent's prompt. An audio or video source's block names the service and
 # the tenant's or the pod's credentials it uses: a request filling one in would
-# switch on a source the setup left off.
+# switch on a source the setup left off. A REPL sandbox's block holds the limits
+# code runs under.
 _SETUP_ONLY_SUFFIXES = (
     "_rule_source_configuration",
     "_system_prompt_source_configuration",
     "_audio_transcription_configuration",
     "_video_captioning_configuration",
+    "_repl_sandbox_configuration",
 )
 
 # Fields of a configuration block only the agent setup sets. Which MCP servers
@@ -64,7 +69,6 @@ _SETUP_ONLY_FIELDS: Dict[str, Set[str]] = {
     "file_memory_store_configuration": {"file_path"},
     "file_notification_channel_configuration": {"directory"},
     "local_file_mcp_oauth_integration_store_configuration": {"file_path"},
-    "monty_repl_sandbox_configuration": {"workspace_directory"},
     "platform_docs_tools_source_configuration": {"docs_base_url"},
     "refiner_configuration": {"ledger_path"},
     "sql_database_tools_source_configuration": {
@@ -92,19 +96,27 @@ def sanitize_bot_params(bot_params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # Remove any keys that clash with protected or setup-only parameters. A
     # block with setup-only fields is kept only as a dict: the resolver also
     # parses a JSON string, which would carry those fields past the strip.
-    return {
-        k: (
-            {
+    sanitized: Dict[str, Any] = {}
+    dropped: List[str] = []
+    for k, v in bot_params.items():
+        if (
+            k in _PROTECTED_HANDLER_PARAMS
+            or k in _SETUP_ONLY_PARAMS
+            or k.endswith(_SETUP_ONLY_SUFFIXES)
+            or (k in _SETUP_ONLY_FIELDS and not isinstance(v, dict))
+        ):
+            dropped.append(k)
+        elif k in _SETUP_ONLY_FIELDS:
+            sanitized[k] = {
                 field: value
                 for field, value in v.items()
                 if field not in _SETUP_ONLY_FIELDS[k]
             }
-            if k in _SETUP_ONLY_FIELDS
-            else v
-        )
-        for k, v in bot_params.items()
-        if k not in _PROTECTED_HANDLER_PARAMS
-        and k not in _SETUP_ONLY_PARAMS
-        and not k.endswith(_SETUP_ONLY_SUFFIXES)
-        and (k not in _SETUP_ONLY_FIELDS or isinstance(v, dict))
-    }
+            dropped.extend(
+                f"{k}.{field}" for field in v if field in _SETUP_ONLY_FIELDS[k]
+            )
+        else:
+            sanitized[k] = v
+    if dropped:
+        logger.info(f"Dropped bot_params keys only the setup sets: {sorted(dropped)}")
+    return sanitized

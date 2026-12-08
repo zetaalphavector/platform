@@ -17,6 +17,7 @@ from zav.llm_tracing import Span
 from zav.pydantic_compat import BaseModel
 
 from zav.prompt_completion.adapters.errors import generate_rate_limit_error
+from zav.prompt_completion.adapters.streaming import with_usage_on_last
 from zav.prompt_completion.adapters.tracing import create_span, end_span
 from zav.prompt_completion.client import (
     BotConversation,
@@ -25,6 +26,7 @@ from zav.prompt_completion.client import (
     ChatMessage,
     ChatMessageSender,
     ChatResponse,
+    ChatUsage,
     FunctionCallRequest,
     PromptAnswer,
     PromptCompletionClient,
@@ -157,20 +159,24 @@ def _usage_details(usage: Any) -> Dict[str, int]:
     }
 
 
+def _chat_usage(details: Dict[str, int]) -> ChatUsage:
+    return ChatUsage(
+        input_tokens=details.get("input", 0)
+        + details.get("cache_read_input_tokens", 0)
+        + details.get("cache_creation_input_tokens", 0),
+        output_tokens=details.get("output", 0),
+    )
+
+
 def _usage(details: Dict[str, int]) -> Dict[str, Any]:
     # Langfuse v2 servers read `usage`, v3 servers `usage_details`, which keeps
     # the cache buckets apart.
-    input_tokens = (
-        details.get("input", 0)
-        + details.get("cache_read_input_tokens", 0)
-        + details.get("cache_creation_input_tokens", 0)
-    )
-    output_tokens = details.get("output", 0)
+    usage = _chat_usage(details)
     return {
         "usage": {
-            "input": input_tokens,
-            "output": output_tokens,
-            "total": input_tokens + output_tokens,
+            "input": usage.input_tokens,
+            "output": usage.output_tokens,
+            "total": usage.input_tokens + usage.output_tokens,
             "unit": "TOKENS",
         },
         "usage_details": details,
@@ -423,7 +429,7 @@ class AnthropicChatClient(ChatCompletionClient):
         }
 
         if stream:
-            return self.__stream(call_kwargs, generation_span)
+            return with_usage_on_last(self.__stream(call_kwargs, generation_span))
 
         try:
             response = await self.__client.messages.create(**call_kwargs)
@@ -432,13 +438,12 @@ class AnthropicChatClient(ChatCompletionClient):
                 error=self.__failure(error, generation_span), chat_message=None
             )
         blocks = [_block_dict(block) for block in response.content]
+        usage_details = (
+            _usage_details(response.usage) if getattr(response, "usage", None) else {}
+        )
 
         end_span(
-            usage=(
-                _usage(_usage_details(response.usage))
-                if getattr(response, "usage", None)
-                else {}
-            ),
+            usage=_usage(usage_details) if usage_details else {},
             span=generation_span,
             content=(
                 response.content[0].text
@@ -447,14 +452,21 @@ class AnthropicChatClient(ChatCompletionClient):
             ),
             role=response.role,
         )
-        return ChatResponse(error=None, chat_message=self.__chat_message_from(blocks))
+        return ChatResponse(
+            error=None,
+            chat_message=self.__chat_message_from(blocks),
+            usage=_chat_usage(usage_details) if usage_details else None,
+        )
 
     @staticmethod
     def __failure(error: Exception, span: Optional[Span]) -> Exception:
         if isinstance(error, anthropic.BadRequestError):
             if span:
                 span.end(attributes={"level": "ERROR", "status_message": error.message})
-            if "exceed context limit" not in error.message:
+            if not any(
+                marker in error.message
+                for marker in ("exceed context limit", "prompt is too long")
+            ):
                 return error
             extra_tokens = None
             if m := re.search(
@@ -463,7 +475,11 @@ class AnthropicChatClient(ChatCompletionClient):
                 input_tokens = int(m.group(1))
                 max_tokens = int(m.group(2))
                 context_limit = int(m.group(3))
+                if max_tokens >= context_limit:
+                    return error
                 extra_tokens = (input_tokens + max_tokens) - context_limit
+            elif m := re.search(r"(\d+) tokens > (\d+) maximum", error.message):
+                extra_tokens = int(m.group(1)) - int(m.group(2))
             return PromptTooLargeError(error.message, extra_tokens=extra_tokens)
         err: Exception = (
             generate_rate_limit_error(error.message, error.response.headers)
@@ -527,6 +543,7 @@ class AnthropicChatClient(ChatCompletionClient):
             content=message.content,
             role=message.sender.value,
         )
+        yield ChatResponse(usage=_chat_usage(usage) if usage else None)
 
     @classmethod
     def from_configuration(

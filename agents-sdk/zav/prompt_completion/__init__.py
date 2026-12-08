@@ -12,6 +12,7 @@ from zav.prompt_completion.client import (
     ChatMessage,
     ChatMessageSender,
     ChatResponse,
+    ChatUsage,
     ContentFilterError,
     FunctionCallRequest,
     FunctionCallResponse,
